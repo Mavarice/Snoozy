@@ -1,0 +1,264 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        html, body { width: 100%; height: 100%; background: transparent; overflow: hidden; }
+      @font-face {
+          font-family: 'ClockFont';
+          src: url('clock.ttf');
+        }
+        #clock {
+          position: fixed;
+          top: 72px;
+          left: 50%;
+           font-family: 'ClockFont';
+          transform: translateX(-50%);
+          color: white;
+          font-size: 88px;
+          text-shadow: 0 0px 0px rgba(0,0,0,0.9);
+          z-index: 1;
+          pointer-events: none;
+          opacity: 0;
+          transition: opacity 0.4s;
+          font-weight:900;
+        }
+
+        video {
+          position: fixed;
+          top: 0; left: 0;
+          width: 100%; height: 100%;
+          object-fit: contain;
+          background: transparent;
+          pointer-events: none;
+          visibility: hidden;
+          opacity: 0;
+          z-index: 2;
+        }
+        video::-webkit-media-controls,
+        video::-webkit-media-controls-enclosure,
+        video::-webkit-media-controls-panel,
+        video::-webkit-media-controls-play-button,
+        video::-webkit-media-controls-overlay-play-button { display: none !important; }
+
+ #clouds {
+  position: fixed;
+  top: -12%;
+  left: -100%;
+  width: 130%;
+  height: 200px;
+  z-index: 1;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 0.8s;
+  display:flex;
+}
+
+#clouds img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  object-position: top;
+  opacity: 0.8;
+}
+
+@keyframes cloudScroll {
+  from { transform: translateX(0); }
+  to   { transform: translateX(-200%); }
+}
+    </style>
+</head>
+<body>
+<div id="clouds">
+    <img src="clouds.png">
+</div>
+<div id="clock"></div>
+
+<video id="v1" muted playsinline preload="auto" disablepictureinpicture disableremoteplayback></video>
+<video id="v2" muted playsinline preload="auto" disablepictureinpicture disableremoteplayback></video>
+
+<script>
+    var v1 = document.getElementById('v1');
+    var v2 = document.getElementById('v2');
+    var active = v1;
+    var buffer = v2;
+    var activeEndedHandler = null;
+
+    // Clip sequence state
+    var pendingIntro = null;
+    var pendingLoop  = null;
+    var pendingOutro = null;
+    var loopsRemaining = 0;
+    var clipPhase = 'idle';
+
+    var showTime = false;
+    var timeInterval = null;
+    var timeFormat = new Intl.DateTimeFormat('default', { hour: 'numeric', minute: '2-digit' });
+
+    function updateClock() {
+      if (!showTime) return;
+      const time = new Date().toLocaleTimeString('en-US', { hour12: true, hour: 'numeric', minute: '2-digit' })
+    .replace(/[a-z\s]/gi, '');
+      document.getElementById('clock').textContent = time;
+    }
+
+    function setShowTime(enabled) {
+      showTime = enabled;
+      const clock = document.getElementById('clock');
+      if (enabled) {
+        clock.style.opacity = '0.55';
+        updateClock();
+        if (!timeInterval) {
+          timeInterval = setInterval(updateClock, 10000);
+        }
+      } else {
+        clock.style.opacity = '0';
+        if (timeInterval) {
+          clearInterval(timeInterval);
+          timeInterval = null;
+        }
+      }
+    }
+
+    if ('mediaSession' in navigator) {
+      navigator.mediaSession.setActionHandler('pause', function() {});
+      navigator.mediaSession.setActionHandler('stop', function() {});
+      navigator.mediaSession.setActionHandler('play', function() { active.play(); });
+    }
+
+    function showVideo(v) {
+      v.style.visibility = 'visible';
+      v.style.opacity = '1';
+    }
+
+    function hideVideo(v) {
+      v.style.opacity = '0';
+      setTimeout(function() {
+        v.style.visibility = 'hidden';
+        v.pause();
+        v.src = '';
+        v.load();
+      }, 150);
+    }
+
+    function attachEndedHandler(v, cb) {
+      if (activeEndedHandler) {
+        v1.removeEventListener('ended', activeEndedHandler);
+        v2.removeEventListener('ended', activeEndedHandler);
+      }
+      activeEndedHandler = cb;
+      v.addEventListener('ended', activeEndedHandler, { once: true });
+    }
+
+    function loadAndPlay(url, onEnded) {
+      buffer.loop = false;
+      buffer.src = url;
+      buffer.load();
+
+      buffer.oncanplay = function() {
+        buffer.oncanplay = null;
+        buffer.onerror = null;
+        buffer.currentTime = 0;
+
+        buffer.play().then(function() {
+          showVideo(buffer);
+          hideVideo(active);
+
+          var tmp = active;
+          active = buffer;
+          buffer = tmp;
+
+          active.currentTime = 0;
+          attachEndedHandler(active, onEnded);
+
+          active.onpause = function() {
+            if (!active.ended) setTimeout(function() { active.play(); }, 50);
+          };
+          buffer.onpause = null;
+
+        }).catch(function(e) {
+          console.log('play error: ' + e);
+          onEnded();
+        });
+      };
+
+      buffer.onerror = function() {
+        buffer.onerror = null;
+        onEnded();
+      };
+    }
+
+    function playCharacterClip(introUrl, loopUrl, outroUrl, loopCount) {
+      clipPhase = 'intro';
+      pendingLoop  = loopUrl;
+      pendingOutro = outroUrl;
+      loopsRemaining = loopCount;
+
+      loadAndPlay(introUrl, onIntroEnded);
+    }
+
+    function onIntroEnded() {
+      clipPhase = 'loop';
+      playNextLoop();
+    }
+
+    function playNextLoop() {
+      if (loopsRemaining <= 0) {
+        clipPhase = 'outro';
+        loadAndPlay(pendingOutro, onOutroEnded);
+        return;
+      }
+      loopsRemaining--;
+      loadAndPlay(pendingLoop, playNextLoop);
+    }
+
+    function onOutroEnded() {
+      clipPhase = 'idle';
+     // Android.onClipSequenceEnded();
+     Android.onClipSequenceEnded(pendingOutro)
+    }
+
+    function playTransitionClip(url) {
+      clipPhase = 'transition';
+      loadAndPlay(url, function() {
+        clipPhase = 'idle';
+        //Android.onClipSequenceEnded();
+        Android.onClipSequenceEnded(url)
+      });
+    }
+function playExitSequence(getupUrl, leaveUrl) {
+  loadAndPlay(getupUrl, function() {
+    loadAndPlay(leaveUrl, function() {
+      Android.onClipSequenceEnded('__exit_done__');
+    });
+  });
+}
+ function runClouds() {
+  var clouds = document.getElementById('clouds');
+
+  if (Math.random() < 0.5) {
+    clouds.style.animation = 'none';
+    clouds.style.left = '100%';
+    clouds.style.opacity = '0.9';
+    clouds.offsetHeight;
+    clouds.style.animation = 'cloudScroll 60s linear forwards';
+
+    setTimeout(function() {
+      clouds.style.opacity = '0';
+      setTimeout(runClouds, 70000);
+    }, 60000);
+  } else {
+    // skip this round, try again after same interval
+    setTimeout(runClouds, 50000);
+  }
+}
+
+setTimeout(function() {
+  runClouds();
+}, 30000);
+    // Expose to Kotlin
+    window.setShowTime = setShowTime;
+</script>
+</body>
+</html>

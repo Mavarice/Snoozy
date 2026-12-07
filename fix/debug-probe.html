@@ -1,0 +1,94 @@
+<!-- Snoozy on-device debug probe. Injected into <head> by repack.sh --debug.
+     Shows a small overlay (bottom-left) and logs "[snoozy] ..." lines via console.log
+     (visible in `adb logcat` under the "chromium" tag if the app doesn't swallow console
+     messages). It never touches playback; it only observes. -->
+<script>
+(function () {
+  var t0 = performance.now();
+  var lines = [];
+  var st = { swaps: 0, blank: 0, blankStrict: 0, jank: 0, maxGap: 0, lifecycle: 0, seeksAfterPlay: 0 };
+  var box;
+
+  function ts() { return ((performance.now() - t0) / 1000).toFixed(2) + 's'; }
+  function name(v) { var s = v.getAttribute('src') || '-'; return s.split('/').pop(); }
+  function log(msg) {
+    var line = '[snoozy ' + ts() + '] ' + msg;
+    try { console.log(line); } catch (e) {}
+    lines.push(line); if (lines.length > 10) lines.shift();
+    render();
+  }
+  function render() {
+    if (!box) return;
+    box.textContent =
+      'swaps ' + st.swaps + '  blank(any) ' + st.blank + '  blank(readyState<2) ' + st.blankStrict +
+      '  seek-after-play ' + st.seeksAfterPlay + '\n' +
+      'jank>50ms ' + st.jank + '  maxGap ' + Math.round(st.maxGap) + 'ms  lifecycle ' + st.lifecycle + '\n' +
+      lines.join('\n');
+  }
+  window.__snoozyStats = st;
+
+  var meta = new WeakMap();
+  function track(v) {
+    var m = { presented: false, wasVisible: false };
+    meta.set(v, m);
+    v.addEventListener('loadstart', function () { m.presented = false; log(v.id + ' load ' + name(v)); });
+    v.addEventListener('emptied', function () { m.presented = false; });
+    v.addEventListener('seeking', function () {
+      if (!v.loop && !v.paused && v.played.length && v.currentTime < 0.05) { st.seeksAfterPlay++; render(); }
+    });
+    v.addEventListener('waiting', function () { if (!v.seeking) log(v.id + ' waiting (stalled) ' + name(v)); });
+    v.addEventListener('error', function () { if (v.getAttribute('src')) log(v.id + ' ERROR ' + (v.error && v.error.code)); });
+    if (v.requestVideoFrameCallback) {
+      var cb = function () { m.presented = true; v.requestVideoFrameCallback(cb); };
+      v.requestVideoFrameCallback(cb);
+    }
+  }
+
+  function visible(v) {
+    var cs = getComputedStyle(v);
+    return cs.visibility !== 'hidden' && parseFloat(cs.opacity) > 0 && cs.display !== 'none';
+  }
+
+  // Page/window lifecycle: if flicker lines up with these, something outside the
+  // app (e.g. the launcher re-starting/covering the dream) is the cause.
+  ['visibilitychange', 'pagehide', 'pageshow', 'freeze', 'resume'].forEach(function (e) {
+    document.addEventListener(e, function () { st.lifecycle++; log('LIFECYCLE ' + e + ' state=' + document.visibilityState); }, true);
+  });
+  ['blur', 'focus', 'resize'].forEach(function (e) {
+    window.addEventListener(e, function () { st.lifecycle++; log('WINDOW ' + e + ' ' + innerWidth + 'x' + innerHeight); });
+  });
+
+  document.addEventListener('DOMContentLoaded', function () {
+    box = document.createElement('pre');
+    box.style.cssText = 'position:fixed;left:8px;bottom:8px;z-index:99;margin:0;padding:6px 8px;' +
+      'font:12px/1.35 monospace;color:#0f0;background:rgba(0,0,0,.65);pointer-events:none;white-space:pre;max-width:70%;';
+    document.body.appendChild(box);
+    var vids = document.querySelectorAll('video');
+    for (var i = 0; i < vids.length; i++) track(vids[i]);
+
+    var last = performance.now(), everShown = false, wasBlank = false, frameNo = 0;
+    function tick(now) {
+      var gap = now - last; last = now;
+      if (gap > st.maxGap) st.maxGap = gap;
+      if (gap > 50) { st.jank++; log('jank: frame gap ' + Math.round(gap) + 'ms'); }
+
+      var any = false, strict = false, desc = [];
+      for (var i = 0; i < vids.length; i++) {
+        var v = vids[i], m = meta.get(v), vis = visible(v);
+        if (vis && !m.wasVisible) { st.swaps++; }
+        m.wasVisible = vis;
+        if (vis && m.presented) { any = true; if (v.readyState >= 2) strict = true; }
+        desc.push(v.id + (vis ? ' vis ' : ' hid ') + name(v) + ' rs' + v.readyState + (m.presented ? ' p' : ' NOFRAME') + (v.seeking ? ' SEEK' : ''));
+      }
+      if (any) everShown = true;
+      if (everShown && !any) { st.blank++; if (!wasBlank) log('BLANK frame: ' + desc.join(' | ')); }
+      if (everShown && !strict) st.blankStrict++;
+      wasBlank = everShown && !any;
+      if (++frameNo % 30 === 0) render(); // cheap: refresh counters ~2x/s
+      requestAnimationFrame(tick);
+    }
+    requestAnimationFrame(tick);
+    log('probe ready, UA ' + (navigator.userAgent.match(/Chrome\/[\d.]+/) || ['?'])[0]);
+  });
+})();
+</script>
