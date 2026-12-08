@@ -1,9 +1,12 @@
 # Snoopy flicker under Projectivy Launcher (Nvidia Shield): investigation, debugging, and fix
 
-**Status:** the cause is narrowed to the `<video>` layer (on-device observation, see §2). A hardened playback page is ready (`index.html`) and tested in desktop Chromium.
-**On the Shield it is not confirmed yet.** Desktop Chromium does not reproduce the flicker
-with either the original or the fixed page, so the next step is the on-device
-debugging below.
+**Status:** not confirmed on the Shield yet. Two candidate fixes are ready, plus builds that
+tell them apart (§5):
+
+* **All-intra clips** (`reencode.sh`): the leading hypothesis, H4 below. On the Shield only the
+  *static* parts of the video vanish, and that is the part VP9 codes as "copy from the
+  previous frame".
+* **Hardened playback page** (`index.html`): removes the element-swap race (H1).
 
 ## 0. Background: there is no app source in this repo
 
@@ -34,7 +37,7 @@ is delivered as a **patched copy of the upstream APK** (see §4).
 
 So while Snoopy sits in a loop, one `<video>` element replaces another about once a second.
 
-## 2. Hypotheses, most likely first
+## 2. Hypotheses (H4, at the end of this section, is now the leading one)
 
 ### H1: swap race in `index.html` (an app bug; Projectivy only makes it lose more often)
 At step 3, "`play()` resolved" does **not** mean that a frame of the new video has reached
@@ -79,6 +82,35 @@ during *any* seek, flicker would line up with loop boundaries (about every 1 s w
 Snoopy loops). Plan B is to play each loop iteration on alternating elements with the same
 "hide the old one only after the new one presented a frame" guard, so no seek ever happens
 on a visible video. Use `find_flicker.py` timings plus the probe's `load` lines to check.
+
+### More observations from the Shield: only *static* parts of the video flicker → H4
+* Snoopy, and anything touching him (e.g. the bird's nest on his head), flickers **only
+  while not moving**. Moving parts never flicker.
+* The doghouse (part of the background PNG, a native view) never flickers, even where
+  Snoopy touches it.
+
+### H4: static regions lose their alpha in the decode/reference path (now the leading theory)
+All clips were inspected frame by frame (`5366` frames, 39 clips). The encoding is clean:
+one keyframe per clip, then ordinary inter frames, with no hidden or alt-ref frames, no
+show-existing frames, and alpha data on every frame. Static stretches are tiny
+"nothing changed" frames of about 46 bytes, made of **skip blocks that copy from the
+reference (previous) frame**. VP9 compresses the alpha stream the same way.
+
+In Chromium (`media/filters/vpx_video_decoder.cc`), VP9 with alpha is decoded in software
+by **two libvpx contexts (colour + alpha) sharing one zero-initialised frame-buffer pool**,
+and the decoded buffers, which are also libvpx's reference frames, are handed to the
+compositor **zero-copy**. So any slip in reference or buffer handling surfaces precisely
+where pixels are copied from the previous frame, i.e. in static regions. Reading a
+zero-filled buffer gives alpha 0, which is transparent. That matches the symptom exactly:
+static parts vanish, moving parts (freshly coded every frame) and the native background
+stay. It fits the swap race (H1) poorly: that would blank Snoopy as a whole,
+including mid-motion.
+
+**Fix for H4:** re-encode every clip as **all-intra** (every frame a keyframe in both
+colour and alpha), so no frame ever copies from another. `reencode.sh` does this with
+ffmpeg/libvpx. The result is visually lossless (about 70 dB PSNR vs the originals), the
+same length and frame timing, about 2x the size (videos 26 MB → 54 MB, APK about 68 MB),
+and needs no app code changes.
 
 ## 3. What was tested here (desktop Chromium, not a Shield)
 
@@ -127,17 +159,22 @@ the JS API that Kotlin calls are untouched.
 ```sh
 # upstream release (720p). The 1080p variant (app-release-1080.apk) works the same way.
 curl -LO https://github.com/avadhesh18/Snoozy/releases/download/v1.0/app-release.apk
-./repack.sh app-release.apk --html original --debug   # -> snoozy-original-debug.apk (unchanged page + probe)
-./repack.sh app-release.apk --debug                   # -> snoozy-fixed-debug.apk
-./repack.sh app-release.apk                           # -> snoozy-fixed.apk (what you keep)
+./reencode.sh app-release.apk intra/                              # all-intra clips (needs ffmpeg w/ libvpx; ~3 min)
+./repack.sh app-release.apk --html original --videos intra/       # A: ONLY the re-encode   -> snoozy-original-intra.apk
+./repack.sh app-release.apk                                       # B: ONLY the page fix    -> snoozy-fixed.apk
+./repack.sh app-release.apk --videos intra/                       # C: both                 -> snoozy-fixed-intra.apk
+./repack.sh app-release.apk --html original --debug               # D: unchanged + probe    -> snoozy-original-debug.apk
 ```
+**Test A first:** if the flicker is gone with *only* the re-encoded clips, H4 is confirmed.
+If B alone also fixes it, H1 was involved. Keep C as the daily build.
+
 These need Android SDK build-tools (`zipalign`, `apksigner`) and a JDK (`keytool`); see the
 header of `repack.sh`. The APKs are signed with your own local key, so **uninstall the Play/
 GitHub copy first** (this resets Snoozy's own settings):
 ```sh
 adb connect <shield-ip>
 adb uninstall com.overdevs.snoozy
-adb install snoozy-original-debug.apk
+adb install snoozy-original-intra.apk
 adb shell settings put secure screensaver_components com.overdevs.snoozy/.SnoozyDreamService
 ```
 
@@ -149,6 +186,13 @@ The debug builds draw a green overlay (bottom-left) with live counters and also 
 * `seek-after-play`: the original's extra seeks (should be 0 on the fixed build)
 * `jank>50ms` / `maxGap`: renderer stalls (H3)
 * `lifecycle`: the page was hidden/shown, blurred, or resized (H2: something touched the dream window)
+* `decoded-alpha drops`: the probe draws every decoded frame into a canvas and counts opaque
+  pixels; a one-frame dip that recovers means **the decoder output itself** lost alpha (H4).
+  This readback may be blocked on the device, because the page is `file://` and the clips
+  are `asset://`, which makes them cross-origin. The overlay then says
+  `alpha readback unavailable`, and builds A/B/C are the test instead. If the readback
+  works, stays at 0, and the screen still flickers, the fault is after decoding
+  (GPU/compositor).
 
 Start the screensaver the way you normally hit the bug (let Projectivy idle, or
 `adb shell am start -n com.android.systemui/.Somnambulator` to start the dream now, if your build has it). In
@@ -191,4 +235,5 @@ adb shell dumpsys dreams                                        # which dream is
 | `debug-probe.html` | on-device diagnostics, injected by `repack.sh --debug` |
 | `repack.sh` | rebuild the upstream APK with either page (+ probe), align, and sign |
 | `find_flicker.py` | find single-frame flickers in a screen recording |
+| `reencode.sh` | re-encode all clips as all-intra VP9-alpha (H4 fix) |
 | `test/` | desktop Chromium harness (`unzip app-release.apk 'assets/*'`, copy `assets/*` + the html files into `test/site/`, then `node test/run.js test/site/index.html 30 4`) |

@@ -6,7 +6,7 @@
 (function () {
   var t0 = performance.now();
   var lines = [];
-  var st = { swaps: 0, blank: 0, blankStrict: 0, jank: 0, maxGap: 0, lifecycle: 0, seeksAfterPlay: 0 };
+  var st = { alphaDrops: 0, alphaSamples: 0, swaps: 0, blank: 0, blankStrict: 0, jank: 0, maxGap: 0, lifecycle: 0, seeksAfterPlay: 0 };
   var box;
 
   function ts() { return ((performance.now() - t0) / 1000).toFixed(2) + 's'; }
@@ -22,6 +22,7 @@
     box.textContent =
       'swaps ' + st.swaps + '  blank(any) ' + st.blank + '  blank(readyState<2) ' + st.blankStrict +
       '  seek-after-play ' + st.seeksAfterPlay + '\n' +
+      'decoded-alpha drops ' + st.alphaDrops + ' (of ' + st.alphaSamples + ' frames read back)\n' +
       'jank>50ms ' + st.jank + '  maxGap ' + Math.round(st.maxGap) + 'ms  lifecycle ' + st.lifecycle + '\n' +
       lines.join('\n');
   }
@@ -39,8 +40,39 @@
     v.addEventListener('waiting', function () { if (!v.seeking) log(v.id + ' waiting (stalled) ' + name(v)); });
     v.addEventListener('error', function () { if (v.getAttribute('src')) log(v.id + ' ERROR ' + (v.error && v.error.code)); });
     if (v.requestVideoFrameCallback) {
-      var cb = function () { m.presented = true; v.requestVideoFrameCallback(cb); };
+      var cb = function () { m.presented = true; sampleAlpha(v, m); v.requestVideoFrameCallback(cb); };
       v.requestVideoFrameCallback(cb);
+    }
+  }
+
+  // Read back the decoded frame (same VideoFrame the compositor gets) and count opaque
+  // pixels. A one-frame dip that recovers on the next frame = the DECODER handed out a frame
+  // with missing alpha. If the screen flickers but this stays 0, the problem is later
+  // (GPU/compositor).
+  var cnv = document.createElement('canvas'); cnv.width = 160; cnv.height = 90;
+  var ctx = cnv.getContext('2d', { willReadFrequently: true });
+  function sampleAlpha(v, m) {
+    if (!visible(v) || v.readyState < 2) { m.hist = []; return; }
+    try {
+      ctx.clearRect(0, 0, 160, 90);
+      ctx.drawImage(v, 0, 0, 160, 90);
+      var d = ctx.getImageData(0, 0, 160, 90).data, n = 0;
+      for (var i = 3; i < d.length; i += 4) if (d[i] > 128) n++;
+    } catch (e) {
+      if (!st.alphaBlocked) { st.alphaBlocked = true; log('alpha readback unavailable here (' + e.name + '); only the screen-level counters apply'); }
+      return;
+    }
+    st.alphaSamples++;
+    var h = m.hist || (m.hist = []);
+    h.push({ n: n, t: v.currentTime, src: name(v) });
+    if (h.length > 3) h.shift();
+    if (h.length === 3 && h[0].src === h[2].src) {
+      var lo = Math.min(h[0].n, h[2].n);
+      if (lo > 50 && h[1].n < 0.7 * lo) {
+        st.alphaDrops++;
+        log('DECODED-ALPHA DROP ' + v.id + ' ' + h[1].src + ' t=' + h[1].t.toFixed(3) +
+            ' opaque px ' + h[0].n + ' -> ' + h[1].n + ' -> ' + h[2].n);
+      }
     }
   }
 
