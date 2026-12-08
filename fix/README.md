@@ -1,6 +1,6 @@
 # Snoopy flicker under Projectivy Launcher (Nvidia Shield): investigation, debugging, and fix
 
-**Status:** a hardened playback page is ready (`index.html`) and tested in desktop Chromium.
+**Status:** the cause is narrowed to the `<video>` layer (on-device observation, see §2). A hardened playback page is ready (`index.html`) and tested in desktop Chromium.
 **On the Shield it is not confirmed yet.** Desktop Chromium does not reproduce the flicker
 with either the original or the fixed page, so the next step is the on-device
 debugging below.
@@ -66,6 +66,19 @@ like a stutter than a blank, but it's worth ruling out.
 
 **The single most useful observation:** when it flickers, does **only Snoopy** vanish
 (background stays)? That points to H1. Does **the whole screen** blink? That points to H2.
+
+### Observation from the Shield (rules out H2)
+Only Snoopy flickers. The doghouse and background colour (native `ImageView` under the
+WebView) and the **clouds (drawn by the same WebView page)** never flicker. So the WebView
+and the dream window are fine; only the `<video>` layer drops out. That fits **H1**,
+not H2.
+
+**If the fixed build still flickers:** the fix keeps one remaining seek, the native loop
+restart (an internal seek back to 0). If the Shield's WebView drops the video layer
+during *any* seek, flicker would line up with loop boundaries (about every 1 s while
+Snoopy loops). Plan B is to play each loop iteration on alternating elements with the same
+"hide the old one only after the new one presented a frame" guard, so no seek ever happens
+on a visible video. Use `find_flicker.py` timings plus the probe's `load` lines to check.
 
 ## 3. What was tested here (desktop Chromium, not a Shield)
 
